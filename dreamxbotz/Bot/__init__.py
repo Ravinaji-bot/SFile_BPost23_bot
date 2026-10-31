@@ -64,7 +64,7 @@ class PostHelperBot(Client):
             api_hash=API_HASH,
             bot_token=token,
             workers=30,
-            plugins=dict(root="plugins", include=["commands", "banned"]),
+            plugins=dict(root="plugins", include=["commands", "banned", "extract"]),
             sleep_threshold=5,
             in_memory=True,
         )
