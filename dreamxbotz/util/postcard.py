@@ -71,11 +71,12 @@ async def send_search_postcard(client, chat_id, files, tenbit=False):
     from the search result `files` and sends it to `chat_id`.
     Returns the sent message, or None when it could not be built/sent (never raises)."""
     try:
-        movie_files, base_name = [], None
+        movie_files, base_name, names = [], None, set()
         for f in files:
             info = extract_media_info(f.file_name, getattr(f, "caption", None) or "")
             if base_name is None:
                 base_name = info["base_name"]
+            names.add(info["base_name"])
             movie_files.append({
                 "quality": info["quality"],
                 "language": info["language"],
@@ -95,7 +96,9 @@ async def send_search_postcard(client, chat_id, files, tenbit=False):
         # THAT record, so both cards show the same qualities, episodes, genres and OTT.
         # Not used for tenbit (ccopy) cards - those keep using the files they were given.
         db_doc = None
-        if not tenbit:
+        # (several file-name spellings of one movie, e.g. Blade 3 + Blade Trinity: the saved record only has one
+        # of them, so the card is built from all the files instead)
+        if not tenbit and len(names) <= 1:
             try:
                 db_doc = await db.movie_updates.find_one({"_id": base_name})
                 if db_doc and not db_doc.get("files"):

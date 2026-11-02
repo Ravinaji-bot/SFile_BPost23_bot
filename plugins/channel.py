@@ -393,6 +393,55 @@ async def media_handler(bot, message):
     except Exception:
         logger.exception("Error processing media")
 
+_resolve_lock = asyncio.Lock()
+
+
+def _movie_ident(details):
+    """IMDb id (or TMDB id) of a movie lookup result, None when unknown."""
+    if not details or details.get("error"):
+        return None
+    imdb_id = details.get("imdb_id")
+    if imdb_id:
+        return str(imdb_id)
+    tmdb_id = details.get("tmdb_id")
+    return f"tmdb:{tmdb_id}" if tmdb_id else None
+
+
+async def _resolve_movie_key(base_name, media_info, group_key):
+    """ONE movie = ONE card. 'Blade 3 (2004)' and 'Blade Trinity (2004)' are the same IMDb/TMDB movie, so a file
+    of the second name joins the card that already exists for the first one (instead of a second card).
+    Only for movies; any problem -> the normal key is used (nothing changes)."""
+    try:
+        if media_info.get("tag") == "#SERIES":
+            return group_key
+        if not hasattr(db, "movie_updates"):
+            db.movie_updates = db.db.movie_updates
+        if await db.movie_updates.find_one({"_id": group_key}, {"_id": 1}):
+            return group_key                                   # this name already has its own card
+        alias = await db.db.movie_alias.find_one({"_id": group_key})
+        if alias:
+            if await db.movie_updates.find_one({"_id": alias["key"]}, {"_id": 1}):
+                return alias["key"]
+            await db.db.movie_alias.delete_one({"_id": group_key})   # its card is gone
+        year = media_info.get("year")
+        if not year:
+            return group_key
+        async with _resolve_lock:
+            details = await get_movie_detailsx(base_name, is_series=False)
+            ident = _movie_ident(details)
+            dyear = str((details or {}).get("year") or "")
+            if not ident or (dyear.isdigit() and str(year).isdigit() and abs(int(dyear) - int(year)) > 1):
+                return group_key                               # unknown movie / looks like a wrong match
+            other = await db.movie_updates.find_one({"imdb_id": ident, "tag": {"$ne": "#SERIES"}}, {"_id": 1})
+            if other and other["_id"] != group_key:
+                await db.db.movie_alias.update_one({"_id": group_key}, {"$set": {"key": other["_id"], "imdb_id": ident}}, upsert=True)
+                logger.info("same movie, one card: %s -> %s (%s)", group_key, other["_id"], ident)
+                return other["_id"]
+    except Exception as e:
+        logger.warning("movie identity check skipped for %s: %s", group_key, e)
+    return group_key
+
+
 async def process_and_send_update(bot, filename, caption, file_id=None, file_size=0, thumb_file_id=None):
     try:
         media_info = extract_media_info(filename, caption)
@@ -404,6 +453,7 @@ async def process_and_send_update(bot, filename, caption, file_id=None, file_siz
         # show being merged into a single combined post.
         group_key = _series_group_key(base_name, media_info["season"]) if media_info["tag"] == "#SERIES" else base_name
 
+        group_key = await _resolve_movie_key(base_name, media_info, group_key)
         lock = locks[group_key]
         async with lock:
             await _process_with_lock(bot, filename, caption, media_info, base_name, group_key, processed, file_id, file_size, thumb_file_id)
@@ -466,6 +516,7 @@ async def _process_with_lock(bot, filename, caption, media_info, base_name, grou
             "rating": details.get("rating", "N/A"),
             "imdb_url": details.get("url", "")if not TMDB_POSTER or error_tmdb else details.get("tmdb_url"),
             "year": details.get("year") or media_info["year"],
+            "imdb_id": _movie_ident(details),     # lets later files with another name of the same movie join this card
             "tag": media_info["tag"],
             "ott_platform": media_info["ott_platform"],
             "message_id": None,

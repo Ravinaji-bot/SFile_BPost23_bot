@@ -195,8 +195,50 @@ def _absorb(main, extra, prefer_extra_title=False):
     main["langs"] = sorted(set(main["langs"]) | set(extra["langs"]), key=lambda x: x.lower())
 
 
+_SITE_TOK = {"com", "net", "org", "co", "www", "bid", "vip", "hub", "free", "mkv", "movies", "movie",
+             "download", "downloads", "hd", "filmy", "cc", "pro"}
+_ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9"}   # no "x": "Saw X" is a real title
+_TAIL_JUNK = {"dual", "hevc", "x264", "x265", "webdl", "bluray", "brrip", "hdrip", "hdtc", "esub", "esubs", "10bit", "4k"}
+_JUNK_REM = re.compile(r"\d|dual|hevc|web|bluray|hdrip|brrip|x26|hdtc|cam")
+
+
+def _canon_movie(title, words, squash):
+    """Cleans one movie title for comparison.
+    'Movies4U Bid Housefull'            -> housefull           (site words in front are dropped)
+    'World4Ufree1 Com Meninblack2Dual..' -> men in black 2     (squashed file name: title + number are rebuilt)
+    'Men In Black Ii' / 'Men In Black 1' -> men in black 2 / men in black   (roman numerals, trailing 1)"""
+    toks = _title_words(title)
+    changed = False
+    while (len(toks) > 1 and (any(c.isdigit() for c in toks[0]) or toks[0] in _SITE_TOK)
+           and squash in "".join(toks[1:])):
+        toks = toks[1:]
+        changed = True
+    for i in range(1, len(toks)):
+        if toks[i] in _TAIL_JUNK or re.fullmatch(r"\d{3,4}p", toks[i]):
+            toks = toks[:i]
+            changed = True
+            break
+    junk = False
+    t0 = toks[0] if toks else ""
+    if len(t0) > len(squash) and t0.startswith(squash) and _JUNK_REM.search(t0[len(squash):]):
+        rem = t0[len(squash):]
+        m = re.match(r"(\d{1,2})(?=\D|$)", rem)
+        num = m.group(1) if (m and int(m.group(1)) <= 15) else None   # 72 / 480 / 1080 are qualities, not a sequel number
+        toks = list(words) + ([num] if num else [])
+        junk = True
+    elif len(toks) > 1 and toks[-1] in _ROMAN:
+        toks[-1] = _ROMAN[toks[-1]]
+        changed = True
+    if len(toks) > 1 and toks[-1] == "1":
+        toks = toks[:-1]
+        changed = True
+    return {"tokens": tuple(toks), "junk": junk, "changed": changed or junk}
+
+
 def _clean_movie_list(movies, search):
-    """Returns the movie buttons without the 'kachra' entries. Falls back to the untouched list when unsure."""
+    """Returns the movie buttons without the 'kachra' entries (site-name prefixes, squashed file names like
+    Meninblack480Pdual, short forms like Sm2 / Amz Spider Man, roman numerals, duplicates). Falls back to the
+    untouched list when unsure."""
     try:
         words = _search_words(search)
         if not movies or not words:
@@ -212,30 +254,179 @@ def _clean_movie_list(movies, search):
             return movies          # nothing matches the typed words: show everything as before
         others = [m for m in movies if not _matches(m)]
 
-        merged = []
+        # 1. same year + same cleaned title -> ONE button
+        groups, slots = {}, []
         for mv in kept:
+            if mv["season"] is not None or not mv.get("show_year", True):
+                slots.append(("mv", mv))             # series season / series pack: untouched
+                continue
+            c = _canon_movie(mv["title"], words, squash)
+            gk = (mv["year"], c["tokens"])
+            if gk not in groups:
+                groups[gk] = []
+                slots.append(("g", gk))
+            groups[gk].append((mv, c))
+
+        # 2. a numbered sequel (Housefull 3, Men In Black 2 ...) is ONE movie even when a file has the wrong year
+        by_tokens = {}
+        for gk in groups:
+            tk = gk[1]
+            if len(tk) > 1 and tk[-1].isdigit() and int(tk[-1]) >= 2:
+                by_tokens.setdefault(tk, []).append(gk)
+        for tk, gks in by_tokens.items():
+            if len(gks) > 1:
+                target = max(gks, key=lambda g: sum(len(m["files"]) for m, _ in groups[g]))
+                for g in gks:
+                    if g != target:
+                        groups[target].extend(groups.pop(g))
+                slots = [x for x in slots if not (x[0] == "g" and x[1] not in groups)]
+
+        # 3. only squashed junk names left for that year (Meninblack4Dual480P) -> join the one real movie of that year
+        real_by_year = {}
+        for gk, mem in groups.items():
+            if any(not c["junk"] for _, c in mem):
+                real_by_year.setdefault(gk[0], []).append(gk)
+        for gk in [g for g, mem in groups.items() if all(c["junk"] for _, c in mem)]:
+            tgt = real_by_year.get(gk[0], [])
+            if gk[0] and len(tgt) == 1 and tgt[0] in groups:
+                groups[tgt[0]].extend(groups.pop(gk))
+        slots = [x for x in slots if not (x[0] == "g" and x[1] not in groups)]
+
+        # build one button per group; the cleanest file title goes first (the card title comes from the first file)
+        merged = []
+        for kind, val in slots:
+            if kind == "mv":
+                merged.append(val)
+                continue
+            mem = sorted(groups[val], key=lambda mc: (mc[1]["changed"], -len(mc[0]["files"])))
+            first_mv, first_c = mem[0]
+            title = first_mv["title"] if not first_c["changed"] else " ".join(first_c["tokens"]).title()
+            langs = sorted({l for m, _ in mem for l in m["langs"]}, key=lambda x: x.lower())
+            files = [f for m, _ in mem for f in m["files"]]
+            merged.append({"title": title, "year": val[0], "season": None, "langs": langs, "files": files,
+                           "show_year": True, "show_lang": False})
+
+        # 4. short forms of the real title in the same year: 'Amz Spider Man' ~ 'The Amazing Spider Man'
+        final = []
+        for mv in merged:
             target = None
-            if mv["season"] is None and mv["year"]:
-                for t in merged:
-                    if t["season"] is None and t["year"] == mv["year"] and _same_movie_alias(t["title"], mv["title"]):
+            if mv["season"] is None and mv.get("show_year", True) and mv["year"]:
+                for t in final:
+                    if (t["season"] is None and t.get("show_year", True) and t["year"] == mv["year"]
+                            and _same_movie_alias(t["title"], mv["title"])):
                         target = t
                         break
             if target is None:
-                merged.append(mv)
+                final.append(mv)
             else:
                 _absorb(target, mv, prefer_extra_title=len(mv["title"]) > len(target["title"]))
+        merged = final
+        for mv in list(merged):
+            if mv["season"] is None and mv.get("show_year", True) and not mv["year"]:
+                cands = [t for t in merged if t is not mv and t["season"] is None and t["year"]
+                         and (_title_key(t["title"]) == _title_key(mv["title"]) or _same_movie_alias(t["title"], mv["title"]))]
+                if len(cands) == 1:
+                    _absorb(cands[0], mv)
+                    merged.remove(mv)
 
+        # 5. entries that do not contain the typed words (Krrish typed as Krish, short forms Sm2 / Tasm1 / Smh):
+        #    joined to the real movie of the same year when they are a spelling / short form of it; a one-short-word
+        #    leftover is hidden as junk; a real-looking title is kept (it is never hidden by mistake)
         for o in others:
-            if o["season"] is not None or not o["year"]:
+            done = False
+            if o["season"] is None and o["year"]:
+                for t in merged:
+                    if (t["season"] is None and t.get("show_year", True) and t["year"] == o["year"]
+                            and (_same_movie_alias(t["title"], o["title"]) or _is_initialism(o["title"], t["title"]))):
+                        _absorb(t, o, prefer_extra_title=len(o["files"]) > len(t["files"]) and not _is_initialism(o["title"], t["title"]))
+                        done = True
+                        break
+            if done:
                 continue
-            for t in merged:
-                if t["season"] is None and t["year"] == o["year"] and _is_initialism(o["title"], t["title"]):
-                    _absorb(t, o)
+            ow = _title_words(o["title"])
+            if len(ow) == 1 and len(ow[0]) <= 5:
+                continue                      # Sm2 / Smh / Tasm1: junk short form with no movie to join
+            pos = len(merged)
+            for i, m in enumerate(merged):
+                if (m["year"] or "") > (o["year"] or ""):
+                    pos = i
                     break
-            # a file that is neither the real title nor its short form is not shown
+            merged.insert(pos, o)
+
+        # the language is only shown when two buttons would look the same (same title + same year)
+        same = {}
+        for m in merged:
+            if m.get("show_year", True) and m["season"] is None:
+                k = (_title_key(m["title"]), m["year"])
+                same[k] = same.get(k, 0) + 1
+        for m in merged:
+            if m.get("show_year", True) and m["season"] is None:
+                m["show_lang"] = same.get((_title_key(m["title"]), m["year"]), 0) > 1
         return merged
     except Exception as e:
         logger.warning("movie list clean-up skipped: %s", e)
+        return movies
+
+
+async def _merge_same_imdb(movies):
+    """Two buttons of the same year that are the SAME movie on IMDb/TMDB ('Blade 3' + 'Blade Trinity') become ONE
+    button with the official title. Only same-year pairs are looked up (cached), with a time limit; on any
+    problem the list is returned unchanged."""
+    try:
+        from utils import find_poster
+        by_year = {}
+        for m in movies:
+            if m["season"] is None and m.get("show_year", True) and m["year"]:
+                by_year.setdefault(m["year"], []).append(m)
+        cands = [m for ms in by_year.values() if len(ms) > 1 for m in ms]
+        if not cands:
+            return movies
+
+        async def _ident(m):
+            try:
+                d = await find_poster(f"{m['title']} {m['year']}", is_series=False)
+            except Exception:
+                return None
+            if not d:
+                return None
+            y = str(d.get("year") or "")
+            if y.isdigit() and str(m["year"]).isdigit() and abs(int(y) - int(m["year"])) > 1:
+                return None          # looks like a wrong match: do not merge on it
+            return (d.get("imdb_id") or None, d.get("title"))
+
+        res = await asyncio.wait_for(asyncio.gather(*[_ident(m) for m in cands]), timeout=8)
+        ident = {id(m): r for m, r in zip(cands, res) if r and r[0]}
+        out, target_of = [], {}
+        for m in movies:
+            r = ident.get(id(m))
+            if not r:
+                out.append(m)
+                continue
+            t = target_of.get(r[0])
+            if t is None:
+                target_of[r[0]] = m
+                out.append(m)
+                continue
+            # same movie: bigger group first (its file name gives the card title), languages joined
+            if len(m["files"]) > len(t["files"]):
+                t["files"] = list(m["files"]) + list(t["files"])
+            else:
+                t["files"] = list(t["files"]) + list(m["files"])
+            t["langs"] = sorted(set(t["langs"]) | set(m["langs"]), key=lambda x: x.lower())
+            t["_merged"] = True
+            if r[1]:
+                t["title"] = r[1]            # the official IMDb/TMDB title
+        same = {}
+        for m in out:
+            if m.get("show_year", True) and m["season"] is None:
+                k = (_title_key(m["title"]), m["year"])
+                same[k] = same.get(k, 0) + 1
+        for m in out:
+            if m.get("show_year", True) and m["season"] is None:
+                m["show_lang"] = same.get((_title_key(m["title"]), m["year"]), 0) > 1
+        return out
+    except Exception as e:
+        logger.warning("IMDb merge of the movie list skipped: %s", e)
         return movies
 
 
@@ -1974,6 +2165,7 @@ async def auto_filter(client, msg, spoll=False):
                     logger.warning("card: could not load all matches, using the first page: %s", e)
                 movies = _group_files_by_movie(all_files)
                 movies = _clean_movie_list(movies, search)
+                movies = await _merge_same_imdb(movies)
                 if season_wanted is not None:
                     # S07E07 / episode typed: only the season button (S07), never the single episode
                     only = [mv for mv in movies if str(mv["season"]).isdigit() and int(mv["season"]) == season_wanted]
