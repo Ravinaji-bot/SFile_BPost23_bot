@@ -265,7 +265,8 @@ BAD_WORDS = {
     "boxoffice",
     "filmy4wap",
     "xyz",
-    "world4ufree"
+    "world4ufree",
+    "runningmovieshd"
 } # Set of bad words to filter out (whole words, any case)
 # Bad PREFIXES: junk uploader tags stuck to the START of a file name / caption
 # (e.g. "❤️ arenaRocky 1976 1080p"). Add new tags here. Removed only at the very start.
