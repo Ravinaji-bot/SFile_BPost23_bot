@@ -27,6 +27,8 @@ Commands (admin only):
     /autopost schedule 10:00 22:00 - post only inside this daily time window (India time);
                                    /autopost schedule off = post any time
     /autopost retry              - put failed collections back in the queue
+    /autopost daily 20:00 50 50  - EVERY DAY at 20:00 (India time) post 50 movie collections, then 50 series collections
+    /autopost daily off | now | status
     /autopost sample on|off      - a 30 second #sample video at the START of every collection (needs ffmpeg)
     /autopost order on|off       - send qualities as: 480p HEVC, 480p, 720p, 720p HEVC, 1080p, 1080p HEVC
     /autopost order 480p, 720p   - your own quality list (this also switches the order ON)
@@ -89,6 +91,7 @@ SORT = GROUP_SORT   # gyear DESC, gkey, ord, _id: all seasons of a show / all mo
 
 K_MOVIE, K_SERIES, K_STICKER = "AP_MOVIE_CH", "AP_SERIES_CH", "AP_STICKER"
 K_COVER, K_DELAY, K_RUNNING, K_NOTIFY = "AP_COVER", "AP_DELAY", "AP_RUNNING", "AP_NOTIFY"
+K_DAILY, K_DAILY_JOB = "AP_DAILY", "AP_DAILY_JOB"   # daily plan {on,time,movies,series} / today's job {date,done_movies,...}
 K_LEFT = "AP_LEFT"          # collections still to do when `start N` was used (restart keeps the limit)
 K_WINDOW = "AP_WINDOW"        # daily posting window "HH:MM-HH:MM" (India time), shared with /postrange
 TZ = pytz.timezone("Asia/Kolkata")
@@ -591,7 +594,17 @@ async def _send_group(bot, q, qdoc, cfg, stats):
 
 
 # --------------------------------------------------------------------------- worker
-async def _post_worker(bot, chat_id, limit):
+def _pending_filter(kind):
+    if kind == "series":
+        return {"status": "pending", "tag": "#SERIES"}
+    if kind == "movie":
+        return {"status": "pending", "tag": {"$ne": "#SERIES"}}
+    return {"status": "pending"}
+
+
+async def _post_worker(bot, chat_id, limit, kind=None, on_group=None):
+    """kind = 'movie' / 'series' posts only that kind (used by the daily job); on_group(n) is called after every
+    finished collection. Returns the stats dict (stats['reason'] says why it ended)."""
     q = _queue()
     bid = bot.me.id
     await ensure_grouped(q, bid)     # show / franchise order (S01 -> S02 -> S03, Spider Man 1 -> 2 -> 3)
@@ -608,7 +621,7 @@ async def _post_worker(bot, chat_id, limit):
                 reason = f"limit of {limit} collections reached"
                 break
 
-            qdoc = await q.find_one({"status": "pending"}, sort=SORT)
+            qdoc = await q.find_one(_pending_filter(kind), sort=SORT)
             if not qdoc:
                 break
             cfg = await _cfg(bot)   # pick up /autopost delay, cover, channel changes live
@@ -634,7 +647,9 @@ async def _post_worker(bot, chat_id, limit):
                                {"$set": {"status": res, "updated_at": datetime.now()}})
             if res == "done":
                 stats["groups"] += 1
-                if limit:     # remember how many are left, so a restart continues with the same limit
+                if on_group:
+                    await on_group(stats["groups"])
+                if limit and not on_group:     # remember how many are left, so a restart continues with the same limit
                     left = max(limit - stats["groups"], 0)
                     await db.update_bot_setting(bid, K_LEFT, left)
                     if left == 0:
@@ -654,6 +669,7 @@ async def _post_worker(bot, chat_id, limit):
         reason = f"error: {html.escape(str(e))}"
     finally:
         _state["stop"] = False
+        stats["reason"] = reason
         if not cancelled:
             try:
                 await db.update_bot_setting(bid, K_RUNNING, False)
@@ -663,6 +679,89 @@ async def _post_worker(bot, chat_id, limit):
                 [head("🏁", "Auto Post ended"), f"📝 Reason : {reason}"],
                 [row("📦", "Collections done", stats["groups"]), row("📤", "Files sent", stats["files"]),
                  row("⏭", "Files skipped", stats["skipped_files"]), row("❌", "Failed collections", stats["failed"])]))
+    return stats
+
+
+# --------------------------------------------------------------------------- daily plan
+def _new_job(d):
+    return {"date": _now_ist().date().isoformat(), "movies": int(d.get("movies", 0)), "series": int(d.get("series", 0)),
+            "done_movies": 0, "done_series": 0, "finished": False}
+
+
+async def _run_daily_job(bot, chat_id, job):
+    """Today's job: `movies` movie collections, then `series` series collections. Progress is saved after every
+    collection, so a restart continues with only what is still missing (the day never gets more than its number)."""
+    bid = bot.me.id
+    q = _queue()
+    note = ""
+    try:
+        if await q.count_documents({"status": "pending"}) == 0:
+            note = "nothing pending in the queue (run /autopost scan)"
+        else:
+            for kind, want, done_key in (("movie", "movies", "done_movies"), ("series", "series", "done_series")):
+                base = int(job.get(done_key, 0))
+                left = int(job.get(want, 0)) - base
+                if left <= 0:
+                    continue
+
+                async def on_group(n, _k=done_key, _b=base):
+                    job[_k] = _b + n
+                    await db.update_bot_setting(bid, K_DAILY_JOB, job)
+
+                st = await _post_worker(bot, chat_id, left, kind=kind, on_group=on_group)
+                reason = str(st.get("reason") or "")
+                if reason.startswith("stopped") or reason.startswith("cannot post"):
+                    note = ("stopped - " if reason.startswith("stopped") else "") + reason
+                    break
+                if reason.startswith("channel not set"):
+                    note = (note + " | " if note else "") + reason
+                elif reason.startswith("queue finished") and int(job.get(done_key, 0)) < int(job.get(want, 0)):
+                    note = (note + " | " if note else "") + f"no more pending {kind} collections"
+        job["finished"] = True
+        await db.update_bot_setting(bid, K_DAILY_JOB, job)
+        await _say(bot, chat_id, block(
+            [head("📅", "Daily post finished", job["date"])],
+            [row("🎬", "Movie collections", f"{job.get('done_movies', 0)} of {job.get('movies', 0)}"),
+             row("📺", "Series collections", f"{job.get('done_series', 0)} of {job.get('series', 0)}")],
+            [f"📝 {note}"] if note else []))
+    except asyncio.CancelledError:
+        raise          # bot restarts: the job stays unfinished and continues by itself
+
+
+async def _daily_loop(bot):
+    """Checks every 30 seconds whether it is time for today's job (or whether an unfinished one must go on)."""
+    bid = bot.me.id
+    while True:
+        try:
+            await asyncio.sleep(30)
+            d = await db.get_bot_setting(bid, K_DAILY, None)
+            if not d or not d.get("on") or _running("scan") or _running("post"):
+                continue
+            hm = _parse_hm(d.get("time"))
+            now = _now_ist()
+            if hm is None:
+                continue
+            job = await db.get_bot_setting(bid, K_DAILY_JOB, None)
+            if job and job.get("date") == now.date().isoformat():
+                if job.get("finished"):
+                    continue
+            else:
+                if now.hour * 60 + now.minute < hm:
+                    continue
+                job = _new_job(d)
+                await db.update_bot_setting(bid, K_DAILY_JOB, job)
+            chat_id = await db.get_bot_setting(bid, K_NOTIFY, None)
+            _state["stop"] = False
+            _state["post"] = asyncio.create_task(_run_daily_job(bot, chat_id, job))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("autopost: daily loop error")
+
+
+def _start_daily_loop(bot):
+    if not _running("daily"):
+        _state["daily"] = asyncio.create_task(_daily_loop(bot))
 
 
 async def resume_autopost(bot):
@@ -670,6 +769,7 @@ async def resume_autopost(bot):
     try:
         await asyncio.sleep(15)
         bid = bot.me.id
+        _start_daily_loop(bot)          # the daily plan (/autopost daily) is checked from now on
         if not await db.get_bot_setting(bid, K_RUNNING, False) or _running("post"):
             return
         chat_id = await db.get_bot_setting(bid, K_NOTIFY, None)
@@ -683,6 +783,19 @@ async def resume_autopost(bot):
 
 
 # --------------------------------------------------------------------------- commands
+async def _daily_line(bot):
+    bid = bot.me.id
+    d = await db.get_bot_setting(bid, K_DAILY, None)
+    if not d or not d.get("on"):
+        return row("📅", "Daily post", "OFF")
+    line = row("📅", "Daily post", f"{d.get('time')} IST  {d.get('movies')} movies + {d.get('series')} series")
+    job = await db.get_bot_setting(bid, K_DAILY_JOB, None)
+    if job and job.get("date") == _now_ist().date().isoformat():
+        line += (f"\n      today: {job.get('done_movies', 0)}/{job.get('movies', 0)} movies, "
+                 f"{job.get('done_series', 0)}/{job.get('series', 0)} series" + (" ✅ finished" if job.get("finished") else ""))
+    return line
+
+
 async def _status_text(bot):
     q = _queue()
     await ensure_grouped(q, bot.me.id)
@@ -711,6 +824,7 @@ async def _status_text(bot):
              row("📝", "Caption", cfg["cap_mode"] + (" (no template saved!)" if cfg["cap_mode"] == "custom" and not cfg["template"] else "")),
              row("🔻", "Footer", "set" if cfg["footer"] else "none") + "    " + row("🚫", "Remove words", len(cfg["remove"])),
              row("🔗", "Cut links/@names", on_off(cfg["clean"]))]
+    extra.append(await _daily_line(bot))
     return block([head("📊", "Auto Post", state)], top, nxt_lines, setup, extra)
 
 
@@ -843,6 +957,56 @@ async def autopost_cmd(bot: Client, message: Message):
         await message.reply_text(
             f"✅ Schedule saved: posts go out only between {args[1]} and {args[2]} (India time).\n"
             "Outside this time the bot waits and continues by itself. It also applies to /postrange.")
+
+    elif sub == "daily":
+        sub2 = args[1].lower() if len(args) > 1 else ""
+        d = await db.get_bot_setting(bid, K_DAILY, None) or {}
+        if sub2 == "off":
+            d["on"] = False
+            await db.update_bot_setting(bid, K_DAILY, d)
+            return await message.reply_text("✅ Daily post OFF.")
+        if sub2 in ("", "status"):
+            return await message.reply_text(
+                "📅 " + (f"Daily post: {d.get('time')} India time -> {d.get('movies')} movie + {d.get('series')} series collections"
+                         if d.get("on") else "Daily post is OFF") + "\n\n"
+                "/autopost daily 20:00 50 50   (time, movie collections, series collections)\n"
+                "/autopost daily now           (run today's job right now)\n/autopost daily off\n\n" + await _daily_line(bot))
+        if sub2 == "now":
+            if _running("scan") or _running("post"):
+                return await message.reply_text("Scan or posting is already running.")
+            if not d:
+                d = {"movies": 50, "series": 50}
+            if await q.count_documents({"status": "pending"}) == 0:
+                return await message.reply_text("Nothing pending. Run /autopost scan first.")
+            cfg = await _cfg(bot)
+            if not cfg["movie_ch"] or not cfg["series_ch"]:
+                return await message.reply_text("Set both channels first: /autopost movie -100...  /autopost series -100...")
+            job = _new_job(d)
+            await db.update_bot_setting(bid, K_DAILY_JOB, job)
+            await db.update_bot_setting(bid, K_NOTIFY, chat_id)
+            _state["stop"] = False
+            _state["post"] = asyncio.create_task(_run_daily_job(bot, chat_id, job))
+            return await message.reply_text(f"▶️ Daily job started now: {job['movies']} movie + {job['series']} series collections.")
+        hm = _parse_hm(args[1])
+        nums = [int(a) for a in args[2:] if a.isdigit()]
+        if hm is None or len(nums) < 2:
+            return await message.reply_text("Usage: /autopost daily 20:00 50 50\n(time in India time, then how many MOVIE "
+                                            "collections and how many SERIES collections every day)")
+        d = {"on": True, "time": f"{hm // 60:02d}:{hm % 60:02d}", "movies": nums[0], "series": nums[1]}
+        await db.update_bot_setting(bid, K_DAILY, d)
+        await db.update_bot_setting(bid, K_NOTIFY, chat_id)
+        now = _now_ist()
+        passed = now.hour * 60 + now.minute >= hm
+        if passed:      # saved after the time: today is skipped, the first run is tomorrow (use "daily now" to run today)
+            job = _new_job(d)
+            job["finished"] = True
+            await db.update_bot_setting(bid, K_DAILY_JOB, job)
+        _start_daily_loop(bot)
+        await message.reply_text(
+            f"✅ Every day at {d['time']} (India time): {nums[0]} movie collections, then {nums[1]} series collections.\n"
+            + ("First run: tomorrow (this time has passed today). /autopost daily now runs it today."
+               if passed else "First run: today.")
+            + "\nNeeds: both channels set, a finished /autopost scan, and the bot running at that time.")
 
     elif sub == "sample":
         if len(args) < 2 or args[1].lower() not in ("on", "off"):
@@ -1028,6 +1192,7 @@ async def autopost_cmd(bot: Client, message: Message):
             "6) /autopost start 5   then   /autopost start\n\n"
             "/autopost schedule 10:00 22:00   (post only in this time window, India time; off = any time)\n"
             "/autopost stop | status | delay [seconds] | cover on|off | retry | clear confirm\n\n"
+            "/autopost daily 20:00 50 50   (every day: 50 movie + 50 series collections)\n\n"
             "New options:\n"
             "/autopost sample on|off   (30 second #sample first)\n"
             "/autopost order on|off  or  /autopost order 480p HEVC, 480p, 720p ...\n"
