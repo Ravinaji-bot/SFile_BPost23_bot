@@ -9,6 +9,7 @@ from utils import get_random_mix_id, get_size, is_subscribed, is_req_subscribed,
 from utils import fsub_gate, get_fsub_buttons
 from rapidfuzz import process
 from utils import strip_cap_header, BoundedDict
+from plugins import series_browser as sb     # one button per series -> seasons -> quality + language -> episodes
 from dreamxbotz.util.file_properties import get_name, get_hash
 from urllib.parse import quote_plus
 
@@ -198,7 +199,24 @@ def _absorb(main, extra, prefer_extra_title=False):
 _SITE_TOK = {"com", "net", "org", "co", "www", "bid", "vip", "hub", "free", "mkv", "movies", "movie",
              "download", "downloads", "hd", "filmy", "cc", "pro"}
 _ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9"}   # no "x": "Saw X" is a real title
-_TAIL_JUNK = {"dual", "hevc", "x264", "x265", "webdl", "bluray", "brrip", "hdrip", "hdtc", "esub", "esubs", "10bit", "4k"}
+_TAIL_JUNK = {"dual", "hevc", "x264", "x265", "webdl", "webrip", "bluray", "brrip", "bdrip", "dvdrip", "hdrip", "hdtc",
+              "hdcam", "camrip", "predvd", "esub", "esubs", "10bit", "4k", "mkv"}
+_JUNK_TITLES = {"unknown", "untitled", "video", "movie", "film", "file", "na", "n a"}
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+_NOT_LEET = re.compile(r"\d{3,4}p|x\d{3}|\d+(?:st|nd|rd|th)|s\d+e?\d*|e\d+|\d+x\d+")
+
+
+def _deleet_words(title):
+    """'M4J0R W3Br1P H1Nd1' -> 'major webrip hindi' (letters hidden behind digits to dodge search)."""
+    out = []
+    for w in _title_words(title):
+        if re.search(r"[a-z]", w) and re.search(r"[013457]", w) and not _NOT_LEET.fullmatch(w):
+            out.append(w.translate(_LEET))
+        else:
+            out.append(w)
+    return out
+
+
 _JUNK_REM = re.compile(r"\d|dual|hevc|web|bluray|hdrip|brrip|x26|hdtc|cam")
 
 
@@ -209,6 +227,12 @@ def _canon_movie(title, words, squash):
     'Men In Black Ii' / 'Men In Black 1' -> men in black 2 / men in black   (roman numerals, trailing 1)"""
     toks = _title_words(title)
     changed = False
+    if squash not in "".join(toks):
+        d = _deleet_words(title)
+        if squash in "".join(d):
+            toks = d
+            changed = True
+    year_tok = None
     while (len(toks) > 1 and (any(c.isdigit() for c in toks[0]) or toks[0] in _SITE_TOK)
            and squash in "".join(toks[1:])):
         toks = toks[1:]
@@ -217,6 +241,9 @@ def _canon_movie(title, words, squash):
         if toks[i] in _TAIL_JUNK or re.fullmatch(r"\d{3,4}p", toks[i]):
             toks = toks[:i]
             changed = True
+            if len(toks) > 1 and re.fullmatch(r"(?:19|20)\d{2}", toks[-1]) and int(toks[-1]) <= 2027:
+                year_tok = toks[-1]          # 'Major 2022 Webrip ...' -> title 'Major', year 2022
+                toks = toks[:-1]
             break
     junk = False
     t0 = toks[0] if toks else ""
@@ -232,7 +259,7 @@ def _canon_movie(title, words, squash):
     if len(toks) > 1 and toks[-1] == "1":
         toks = toks[:-1]
         changed = True
-    return {"tokens": tuple(toks), "junk": junk, "changed": changed or junk}
+    return {"tokens": tuple(toks), "junk": junk, "changed": changed or junk, "year": year_tok}
 
 
 def _clean_movie_list(movies, search):
@@ -247,7 +274,10 @@ def _clean_movie_list(movies, search):
 
         def _matches(mv):
             key = _title_key(mv["title"])
-            return squash in key or all(w in key for w in words)
+            if squash in key or all(w in key for w in words):
+                return True
+            dkey = "".join(_deleet_words(mv["title"]))          # M4J0R = MAJOR
+            return squash in dkey or all(w in dkey for w in words)
 
         kept = [m for m in movies if _matches(m)]
         if not kept:
@@ -261,11 +291,24 @@ def _clean_movie_list(movies, search):
                 slots.append(("mv", mv))             # series season / series pack: untouched
                 continue
             c = _canon_movie(mv["title"], words, squash)
-            gk = (mv["year"], c["tokens"])
+            gk = (mv["year"] or c.get("year"), c["tokens"])
             if gk not in groups:
                 groups[gk] = []
                 slots.append(("g", gk))
             groups[gk].append((mv, c))
+
+        # 1b. site / uploader words in front of the title ('Htpmovies Org Major', 'Alpha Official Major') -> the plain
+        #     title of the same year ('Major'), when that plain title starts with the typed words
+        for gk in sorted(list(groups), key=lambda g: -len(g[1])):
+            if gk not in groups or not gk[0]:
+                continue
+            for sk in sorted(list(groups), key=lambda g: len(g[1])):
+                if (sk != gk and sk in groups and sk[0] == gk[0] and len(sk[1]) >= len(words)
+                        and len(sk[1]) < len(gk[1]) and len(gk[1]) - len(sk[1]) <= 3
+                        and gk[1][-len(sk[1]):] == sk[1] and sk[1][:len(words)] == tuple(words)):
+                    groups[sk].extend(groups.pop(gk))
+                    break
+        slots = [x for x in slots if not (x[0] == "g" and x[1] not in groups)]
 
         # 2. a numbered sequel (Housefull 3, Men In Black 2 ...) is ONE movie even when a file has the wrong year
         by_tokens = {}
@@ -280,6 +323,26 @@ def _clean_movie_list(movies, search):
                     if g != target:
                         groups[target].extend(groups.pop(g))
                 slots = [x for x in slots if not (x[0] == "g" and x[1] not in groups)]
+
+        # 2b. exactly the same title with release years only 1 apart (1992 / 1993) is ONE movie
+        by_tok = {}
+        for gk in groups:
+            if gk[0] and str(gk[0]).isdigit():
+                by_tok.setdefault(gk[1], []).append(gk)
+        for tk, gks in by_tok.items():
+            gks.sort(key=lambda g: int(g[0]))
+            cluster = [gks[0]]
+            for g in gks[1:] + [None]:
+                if g is not None and int(g[0]) - int(cluster[-1][0]) <= 1:
+                    cluster.append(g)
+                    continue
+                if len(cluster) > 1:
+                    target = max(cluster, key=lambda x: sum(len(m["files"]) for m, _ in groups[x]))
+                    for x in cluster:
+                        if x != target:
+                            groups[target].extend(groups.pop(x))
+                cluster = [g] if g is not None else []
+        slots = [x for x in slots if not (x[0] == "g" and x[1] not in groups)]
 
         # 3. only squashed junk names left for that year (Meninblack4Dual480P) -> join the one real movie of that year
         real_by_year = {}
@@ -344,13 +407,18 @@ def _clean_movie_list(movies, search):
             if done:
                 continue
             ow = _title_words(o["title"])
+            if any(len(w) >= 8 and len(re.findall(r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", w)) >= 3 for w in ow):
+                continue                      # letters and digits mixed all through a word = scrambled name, not a title
+            if " ".join(ow) in _JUNK_TITLES or (len(ow) == 1 and len(ow[0]) >= 6 and not re.search(r"[aeiou]", ow[0])):
+                continue                      # 'Unknown' / 'Mgrpdskmhd': no real title at all
             if len(ow) == 1 and len(ow[0]) <= 5:
                 continue                      # Sm2 / Smh / Tasm1: junk short form with no movie to join
-            pos = len(merged)
-            for i, m in enumerate(merged):
-                if (m["year"] or "") > (o["year"] or ""):
-                    pos = i
-                    break
+            pos = len(merged)                 # no year -> at the end; otherwise in year order
+            if o["year"]:
+                for i, m in enumerate(merged):
+                    if m["year"] and m["year"] > o["year"]:
+                        pos = i
+                        break
             merged.insert(pos, o)
 
         # the language is only shown when two buttons would look the same (same title + same year)
@@ -933,6 +1001,55 @@ async def advantage_spoll_choker(bot, query):
         await k.delete()
 
 # Qualities
+_OPT_CACHE = BoundedDict(200)
+
+
+async def _option_files(chat_id, key):
+    """The files of this search (up to CARD_SEARCH_LIMIT): the Quality / Language / Season screens list only what is in them."""
+    if key in _OPT_CACHE:
+        return _OPT_CACHE[key]
+    search = FRESH.get(key)
+    files = []
+    if search:
+        try:
+            files, _, _ = await get_search_results(chat_id, search.replace("_", " "), offset=0, filter=True,
+                                                   max_results=CARD_SEARCH_LIMIT)
+        except Exception as e:
+            logger.warning("filter options: could not read the files (%s) - the full lists are shown", e)
+            files = []
+    _OPT_CACHE[key] = files
+    return files
+
+
+def _present_qualities(files):
+    have = set()
+    for f in files:
+        label = sb.file_quality(f)
+        if label != "Other":
+            have.add(label.split()[0].upper())
+        if re.search(r"(?<![a-z0-9])4k(?![a-z0-9])", f.file_name or "", re.I):
+            have.add("4K")
+    return [q for q in QUALITIES if q in have]
+
+
+def _present_languages(files):
+    """[(button text, code)] of the languages that are in the files (the bot's own languages keep their style / code)."""
+    code_of = {"Malayalam": "mal", "Tamil": "tam", "English": "eng", "Hindi": "hin", "Telugu": "tel", "Kannada": "kan",
+               "Gujarati": "guj", "Marathi": "mar", "Punjabi": "pun"}
+    shown = {code: name for name, code in LANGUAGES.items()}
+    have = {l for f in files for l in sb.file_langs(f)} - {"Other"}
+    order = {n: i for i, (n, _) in enumerate(sb._LANGS)}
+    out = []
+    for lang in sorted(have, key=lambda x: (order.get(x, 99), x)):
+        code = code_of.get(lang)
+        out.append((shown.get(code, lang), code) if code else (lang, lang.lower()))
+    return out
+
+
+def _present_seasons(files):
+    return sorted({n for n in (sb.file_season(f) for f in files) if n})
+
+
 @Client.on_callback_query(filters.regex(r"^qualities#"))
 async def qualities_cb_handler(client: Client, query: CallbackQuery):
     _, req, key = query.data.split("#")
@@ -951,13 +1068,17 @@ async def qualities_cb_handler(client: Client, query: CallbackQuery):
         return await query.answer(script.OLD_ALRT_TXT.format(query.from_user.first_name), show_alert=True)
     search = search.replace(' ', '_')
 
+    opt_files = await _option_files(query.message.chat.id, key)
+    qlist = _present_qualities(opt_files) if opt_files else list(QUALITIES)       # only the qualities that are in the files
+    if opt_files and not qlist:
+        return await query.answer("No quality found in these files", show_alert=True)
     btn = []
-    for i in range(0, len(QUALITIES), 2):
-        q1 = QUALITIES[i]
+    for i in range(0, len(qlist), 2):
+        q1 = qlist[i]
         row = [InlineKeyboardButton(
             text=q1, callback_data=f"fq#{q1.lower()}#{req}#{key}")]
-        if i + 1 < len(QUALITIES):
-            q2 = QUALITIES[i + 1]
+        if i + 1 < len(qlist):
+            q2 = qlist[i + 1]
             row.append(InlineKeyboardButton(
                 text=q2, callback_data=f"fq#{q2.lower()}#{req}#{key}"))
         btn.append(row)
@@ -1111,7 +1232,10 @@ async def languages_cb_handler(client: Client, query: CallbackQuery):
         return await query.answer(script.OLD_ALRT_TXT.format(query.from_user.first_name), show_alert=True)
     search = search.replace(' ', '_')
 
-    items = list(LANGUAGES.items())
+    opt_files = await _option_files(query.message.chat.id, key)
+    items = _present_languages(opt_files) if opt_files else list(LANGUAGES.items())     # only the languages that are in the files
+    if opt_files and not items:
+        return await query.answer("No language found in these files", show_alert=True)
     btn = []
 
     for i in range(0, len(items), 2):
@@ -1259,13 +1383,17 @@ async def seasons_cb_handler(client: Client, query: CallbackQuery):
         pass
     offset = 0
     btn: list[list[InlineKeyboardButton]] = []
-    for i in range(0, len(SEASONS) - 1, 2):
-        btn.append([
-            InlineKeyboardButton(
-                f"Sᴇᴀꜱᴏɴ {SEASONS[i][1:]}", callback_data=f"fs#{SEASONS[i].lower()}#{req}#{key}"),
-            InlineKeyboardButton(
-                f"Sᴇᴀꜱᴏɴ {SEASONS[i+1][1:]}", callback_data=f"fs#{SEASONS[i+1].lower()}#{req}#{key}")
-        ])
+    opt_files = await _option_files(query.message.chat.id, key)
+    season_tags = [f"S{n:02d}" for n in _present_seasons(opt_files)] if opt_files else list(SEASONS)   # only the seasons in the files
+    if opt_files and not season_tags:
+        return await query.answer("No season found in these files", show_alert=True)
+    for i in range(0, len(season_tags), 2):
+        row = [InlineKeyboardButton(
+            f"Sᴇᴀꜱᴏɴ {season_tags[i][1:]}", callback_data=f"fs#{season_tags[i].lower()}#{req}#{key}")]
+        if i + 1 < len(season_tags):
+            row.append(InlineKeyboardButton(
+                f"Sᴇᴀꜱᴏɴ {season_tags[i+1][1:]}", callback_data=f"fs#{season_tags[i+1].lower()}#{req}#{key}"))
+        btn.append(row)
 
     btn.insert(
         0,
@@ -1417,6 +1545,9 @@ async def cb_handler(client: Client, query: CallbackQuery):
         if ANYONE_CAN_CLICK is False and int(user) != 0 and query.from_user.id != int(user):
             return await query.answer(script.ALRT_TXT.format(query.from_user.first_name), show_alert=True)
         await query.answer(url=f"https://t.me/{temp.U_NAME}?start=file_{query.message.chat.id}_{file_id}")
+
+    elif query.data.startswith(sb.PREFIX):
+        await sb.handle(client, query)
 
     elif query.data.startswith("cardsend"):
         ident, key = query.data.split("#")
@@ -2155,6 +2286,7 @@ async def auto_filter(client, msg, spoll=False):
             )
             # one button per movie (title + year + language): a click sends ALL files of that movie only
             movie_rows = []
+            series_groups = []
             try:
                 all_files = files
                 try:
@@ -2170,17 +2302,30 @@ async def auto_filter(client, msg, spoll=False):
                     # S07E07 / episode typed: only the season button (S07), never the single episode
                     only = [mv for mv in movies if str(mv["season"]).isdigit() and int(mv["season"]) == season_wanted]
                     movies = only or movies
+                series_groups = []
+                try:
+                    movies, series_groups = sb.collapse(movies)     # "Game of Thrones S01 / S02 ..." -> one "📺 Game of Thrones (Season 1–8)"
+                except Exception as e:
+                    logger.warning("series buttons skipped: %s", e)
+                    series_groups = []
                 if movies:   # one OR many movies: always a button with the movie / series name that opens the poster-style card
                     for i, mv in enumerate(movies[:CARD_MAX_MOVIE_BTNS], start=1):
+                        if mv.get("_series") is not None:
+                            movie_rows.append([sb.series_button(key, mv)])
+                            continue
                         sub_key = f"{key}G{i}"   # only letters/digits/-: it travels inside a t.me ?start= link
                         temp.GETALL[sub_key] = mv["files"]
                         _t = asyncio.create_task(db.save_getall(sub_key, [f.file_id for f in mv["files"]]))
                         _BG_TASKS.add(_t)
                         _t.add_done_callback(_BG_TASKS.discard)
-                        movie_rows.append([InlineKeyboardButton(
-                            _movie_button_label(mv),
-                            callback_data=f"cardsend#{sub_key}"   # always the poster-style movie card post (all qualities of that movie / season)
-                        )])
+                        if mv.get("season") is None and mv.get("show_year", True):
+                            # a movie: quality + language buttons first (like a series); "Poster Card" there opens the old card
+                            movie_rows.append([sb.movie_button(key, sb.add_movie(series_groups, mv, sub_key), _movie_button_label(mv))])
+                        else:
+                            movie_rows.append([InlineKeyboardButton(
+                                _movie_button_label(mv),
+                                callback_data=f"cardsend#{sub_key}"   # the poster-style movie card post (all qualities of that movie / season)
+                            )])
             except Exception as e:
                 logger.exception("card: movie grouping failed, falling back to one download button: %s", e)
                 movie_rows = []
@@ -2194,6 +2339,10 @@ async def auto_filter(client, msg, spoll=False):
                     "📩 Download File ↗️",
                     callback_data=f"cardsend#{key}" if settings.get('post_style_dl') else f"sendfiles#{key}"
                 )])
+            try:
+                sb.remember(key, series_groups, card_btn)
+            except Exception:
+                pass
             sent = await message.reply_text(
                 text=card_cap,
                 reply_markup=InlineKeyboardMarkup(card_btn),
