@@ -2305,6 +2305,13 @@ async def auto_filter(client, msg, spoll=False):
                 series_groups = []
                 try:
                     movies, series_groups = sb.collapse(movies)     # "Game of Thrones S01 / S02 ..." -> one "📺 Game of Thrones (Season 1–8)"
+
+                    def _reg_card(ck, fl):
+                        temp.GETALL[ck] = fl
+                        _tt = asyncio.create_task(db.save_getall(ck, [f.file_id for f in fl]))
+                        _BG_TASKS.add(_tt)
+                        _tt.add_done_callback(_BG_TASKS.discard)
+                    sb.register_cards(key, series_groups, _reg_card)    # "🖼 Poster Card" button of every season
                 except Exception as e:
                     logger.warning("series buttons skipped: %s", e)
                     series_groups = []

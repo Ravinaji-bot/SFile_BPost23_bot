@@ -111,7 +111,7 @@ def collapse(movies):
         k = _key(mv["title"])
         g = by_key.get(k)
         if g is None:
-            g = {"_series": len(groups), "title": mv["title"], "seasons": {}}
+            g = {"_series": len(groups), "kind": "series", "title": mv["title"], "seasons": {}, "cards": {}}
             by_key[k] = g
             groups.append(g)
             out.append(g)
@@ -127,6 +127,17 @@ def add_movie(groups, mv, card_key):
          "seasons": {0: list(mv["files"])}, "card": card_key}
     groups.append(g)
     return g
+
+
+def register_cards(key, groups, register):
+    """Every season of a series gets a poster-card key (like a movie): register(card_key, files) stores its files."""
+    for g in groups:
+        if g.get("kind") != "series":
+            continue
+        for season, files in g["seasons"].items():
+            ck = f"{key}T{g['_series']}S{season}"        # only letters / digits / '-' : it travels inside a t.me ?start= link
+            register(ck, files)
+            g["cards"][season] = ck
 
 
 def movie_button(key, g, label):
@@ -232,8 +243,9 @@ def season_screen(key, gi, g, season, qi, li):
                 else:
                     ep_buttons.append(_btn(f"📦 Pack · {get_size(f.file_size)}", tail % 4 + f"|p{i}"))
             rows += [[b] for b in ep_buttons[:MAX_EPISODE_BUTTONS]] if is_movie else _rows3(ep_buttons[:MAX_EPISODE_BUTTONS])
-    if is_movie and g.get("card"):      # the old poster-style movie card is still one click away
-        rows.append([_btn("🖼 ᴘᴏsᴛᴇʀ ᴄᴀʀᴅ", f"cardsend#{g['card']}")])
+    card = g.get("card") if is_movie else (g.get("cards") or {}).get(season)
+    if card:                            # the poster-style card (all qualities of this movie / season) is one click away
+        rows.append([_btn("🖼 ᴘᴏsᴛᴇʀ ᴄᴀʀᴅ", f"cardsend#{card}")])
     back = f"{PREFIX}1|{key}|{gi}" if len(g["seasons"]) > 1 else f"{PREFIX}b|{key}"
     rows.append([_btn("↭ ʙᴀᴄᴋ ᴛᴏ ꜱᴇᴀꜱᴏɴꜱ ↭" if len(g["seasons"]) > 1 else "↭ ʙᴀᴄᴋ ᴛᴏ ʀᴇsᴜʟᴛs ↭", back)])
     return rows
