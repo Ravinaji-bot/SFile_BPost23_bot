@@ -262,6 +262,36 @@ def _canon_movie(title, words, squash):
     return {"tokens": tuple(toks), "junk": junk, "changed": changed or junk, "year": year_tok}
 
 
+_UPLOADER_WORDS = {"tv", "ofcc", "official", "hd", "hq", "movies", "movie", "films", "film", "series", "webseries", "web",
+                   "org", "com", "net", "bid", "vip", "free", "hub", "zone", "world", "club", "alpha", "mkv", "pro", "play",
+                   "cc", "mx", "in", "co", "htpmovies"}
+
+
+def _strip_uploader(title, squash):
+    """'Tv Ofcc Breaking Bad' -> 'Breaking Bad'  /  'Movies4U Bid Housefull' -> 'Housefull'
+    (uploader / site words in front, only while the typed title is still in what is left)."""
+    parts = (title or "").split()
+    while len(parts) > 1:
+        w = re.sub(r"[^a-z0-9]+", "", parts[0].lower())
+        if (w in _UPLOADER_WORDS or any(c.isdigit() for c in w)) and squash in re.sub(r"[^a-z0-9]+", "", "".join(parts[1:]).lower()):
+            parts = parts[1:]
+        else:
+            break
+    return " ".join(parts) if parts else title
+
+
+def _dissimilar(title, squash):
+    """True when the title has nothing to do with what was typed ('Merged' / 'Movies1782' for 'breaking bad')."""
+    import difflib
+    key = _title_key(title)
+    if not key or not squash:
+        return False
+    best = max(difflib.SequenceMatcher(None, squash, key).ratio(),
+               difflib.SequenceMatcher(None, squash, key[:len(squash) + 4]).ratio(),
+               difflib.SequenceMatcher(None, squash, "".join(_deleet_words(title))).ratio())
+    return best < 0.55
+
+
 def _clean_movie_list(movies, search):
     """Returns the movie buttons without the 'kachra' entries (site-name prefixes, squashed file names like
     Meninblack480Pdual, short forms like Sm2 / Amz Spider Man, roman numerals, duplicates). Falls back to the
@@ -283,6 +313,9 @@ def _clean_movie_list(movies, search):
         if not kept:
             return movies          # nothing matches the typed words: show everything as before
         others = [m for m in movies if not _matches(m)]
+        for m in kept:             # series seasons / packs: "Tv Ofcc Breaking Bad" is "Breaking Bad"
+            if m["season"] is not None or not m.get("show_year", True):
+                m["title"] = _strip_uploader(m["title"], squash)
 
         # 1. same year + same cleaned title -> ONE button
         groups, slots = {}, []
@@ -406,6 +439,8 @@ def _clean_movie_list(movies, search):
                         break
             if done:
                 continue
+            if _dissimilar(o["title"], squash):
+                continue                      # 'Merged' / 'Movies1782' for 'breaking bad': it only came in through a caption
             ow = _title_words(o["title"])
             if any(len(w) >= 8 and len(re.findall(r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", w)) >= 3 for w in ow):
                 continue                      # letters and digits mixed all through a word = scrambled name, not a title

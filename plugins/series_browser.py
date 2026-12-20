@@ -105,9 +105,12 @@ def collapse(movies):
     groups, out, by_key = [], [], {}
     for mv in movies:
         season = mv.get("season")
-        if season is None or not str(season).isdigit():
+        # a "pack" of a series (no season number, e.g. "Breaking Bad Complete") is season 0 = "Complete" of that series
+        is_pack = season is None and mv.get("show_year", True) is False
+        if not is_pack and (season is None or not str(season).isdigit()):
             out.append(mv)
             continue
+        season = 0 if is_pack else season
         k = _key(mv["title"])
         g = by_key.get(k)
         if g is None:
@@ -145,7 +148,8 @@ def movie_button(key, g, label):
 
 
 def series_label(g, limit=60):
-    suffix = f" (Season {season_range(g['seasons'])})"
+    rng = season_range([n for n in g["seasons"] if n])
+    suffix = f" (Season {rng})" if rng else " (Complete)"
     title = g["title"]
     room = max(limit - len("📺 ") - len(suffix), 8)
     if len(title) > room:
@@ -172,9 +176,11 @@ def _rows3(buttons):
 
 
 def season_picker(key, gi, g):
-    nums = sorted(g["seasons"], reverse=True)
+    nums = sorted((n for n in g["seasons"] if n), reverse=True)
     rows = [[_btn("👇 ꜱᴇʟᴇᴄᴛ ꜱᴇᴀꜱᴏɴ 👇", f"{PREFIX}n")]]
     rows += _rows3([_btn(f"S{n:02d}", f"{PREFIX}2|{key}|{gi}|{n}|x|x") for n in nums])
+    if 0 in g["seasons"]:
+        rows.append([_btn("📦 ᴄᴏᴍᴘʟᴇᴛᴇ", f"{PREFIX}2|{key}|{gi}|0|x|x")])
     rows.append([_btn("↭ ʙᴀᴄᴋ ᴛᴏ ʀᴇsᴜʟᴛs ↭", f"{PREFIX}b|{key}")])
     return rows
 
@@ -204,7 +210,7 @@ def season_screen(key, gi, g, season, qi, li):
         return f"{PREFIX}2|{key}|{gi}|{season}|{new_q}|{new_l}"
 
     is_movie = g.get("kind") == "movie"
-    head = f"🎬 {g['title'][:44]}" + (f" ({g['year']})" if g.get("year") else "") if is_movie else f"📺 {g['title'][:40]} · S{season:02d}"
+    head = f"🎬 {g['title'][:44]}" + (f" ({g['year']})" if g.get("year") else "") if is_movie else (f"📺 {g['title'][:40]} · S{season:02d}" if season else f"📺 {g['title'][:40]} · Complete")
     rows = [[_btn(head, f"{PREFIX}n")]]
     if show_quals:
         rows.append([_btn("✦ ǫᴜᴀʟɪᴛʏ ✦", f"{PREFIX}n")])
