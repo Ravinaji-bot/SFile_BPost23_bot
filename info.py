@@ -498,6 +498,7 @@ ADMIN_CMDS = {
     "postrange": "Post a range of files",
     "ccopy": "Channel copy",
     "autoforward": "Auto copy new videos: movies and series to 2 channels",
+    "dailytask": "Task for users (start your link bot): on / off, words, once",
     "franchise": "Join movie names into one franchise (order of collections)",
     "bcdelete": "Auto delete time of broadcasts (owner)",
     "statuschannel": "Private channel for the messages of the background jobs",
